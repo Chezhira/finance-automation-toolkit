@@ -10,6 +10,8 @@ Matches Odoo GL export against bank statement using:
 4. Exception report for unmatched rows
 """
 
+import math
+from collections import Counter, defaultdict
 import pandas as pd
 from datetime import timedelta
 
@@ -21,9 +23,9 @@ from datetime import timedelta
 def load_odoo_export(filepath: str) -> pd.DataFrame:
     """
     Load Odoo GL export CSV.
-    Expected columns: date, reference, description, debit, credit, currency
+    Expected columns: date, reference, description, debit, credit, entity, currency
     """
-    df = pd.read_csv(filepath, parse_dates=["date"])
+    df = pd.read_csv(filepath, parse_dates=["date"], dtype={"entity": str, "currency": str})
     df.columns = df.columns.str.strip().str.lower().str.replace(" ", "_")
     df["amount"] = df["debit"].fillna(0) - df["credit"].fillna(0)
     df["source"] = "odoo"
@@ -36,9 +38,9 @@ def load_odoo_export(filepath: str) -> pd.DataFrame:
 def load_bank_statement(filepath: str) -> pd.DataFrame:
     """
     Load bank statement CSV.
-    Expected columns: date, reference, description, debit, credit
+    Expected columns: date, reference, description, debit, credit, entity, currency
     """
-    df = pd.read_csv(filepath, parse_dates=["date"])
+    df = pd.read_csv(filepath, parse_dates=["date"], dtype={"entity": str, "currency": str})
     df.columns = df.columns.str.strip().str.lower().str.replace(" ", "_")
     df["amount"] = df["debit"].fillna(0) - df["credit"].fillna(0)
     df["source"] = "bank"
@@ -52,98 +54,65 @@ def load_bank_statement(filepath: str) -> pd.DataFrame:
 # 2. MATCHING LOGIC
 # ─────────────────────────────────────────────
 
-def exact_match(odoo: pd.DataFrame, bank: pd.DataFrame) -> tuple:
-    """
-    Pass 1: Exact match on amount + date + reference.
-    Returns updated odoo and bank DataFrames.
-    """
-    match_count = 0
+def _match(odoo, bank, kind, days=None):
+    """Only accept mutual one-to-one candidates in the same accounting scope."""
+    if not odoo.index.is_unique or not bank.index.is_unique:
+        raise ValueError("Unique row indices required")
 
-    for i, o_row in odoo[~odoo["matched"]].iterrows():
-        candidates = bank[
-            (~bank["matched"]) &
-            (bank["amount"] == o_row["amount"]) &
-            (bank["date"] == o_row["date"]) &
-            (bank["reference"].str.strip().str.upper() ==
-             str(o_row["reference"]).strip().upper())
-        ]
-        if not candidates.empty:
-            j = candidates.index[0]
-            match_id = f"EXACT-{match_count+1:04d}"
-            odoo.at[i, "matched"] = True
-            odoo.at[i, "match_type"] = "EXACT"
-            odoo.at[i, "match_id"] = match_id
-            bank.at[j, "matched"] = True
-            bank.at[j, "match_type"] = "EXACT"
-            bank.at[j, "match_id"] = match_id
-            match_count += 1
+    def key(row):
+        entity, currency = row.get("entity"), row.get("currency")
+        if pd.isna(entity) or pd.isna(currency) or pd.isna(row["date"]):
+            return None
+        entity, currency = str(entity).strip(), str(currency).strip().upper()
+        if not entity or not currency or not math.isfinite(row["amount"]):
+            return None
+        result = (entity, currency, row["amount"])
+        if days is None:
+            ref = row.get("reference")
+            if pd.isna(ref) or not str(ref).strip():
+                return None
+            result += (row["date"], str(ref).strip().upper())
+        return result
 
-    print(f"  Pass 1 - Exact matches:       {match_count}")
+    groups = defaultdict(list)
+    for j, row in bank[~bank["matched"]].iterrows():
+        group = key(row)
+        if group is not None:
+            groups[group].append((j, row["date"]))
+    candidates = {}
+    counts = Counter()
+    for i, row in odoo[~odoo["matched"]].iterrows():
+        choices = [j for j, date in groups.get(key(row), ())
+                   if days is None or abs(row["date"] - date) <= timedelta(days=days)]
+        counts.update(choices)
+        if len(choices) == 1:
+            candidates[i] = choices[0]
+
+    count = 0
+    label = {"EXACT": "EXACT", "NEAR": f"NEAR (±{days}d)",
+             "REVIEW": f"AMOUNT-ONLY (±{days}d)"}[kind]
+    for i, j in candidates.items():
+        if counts[j] != 1:
+            continue
+        count += 1
+        for frame, index in ((odoo, i), (bank, j)):
+            frame.at[index, "matched"] = True
+            frame.at[index, "match_type"] = label
+            frame.at[index, "match_id"] = f"{kind}-{count:04d}"
+    print(f"  {kind} matches: {count}")
     return odoo, bank
 
 
-def near_match(odoo: pd.DataFrame, bank: pd.DataFrame, day_tolerance: int = 3) -> tuple:
-    """
-    Pass 2: Near match — same amount, date within ±N days.
-    """
-    match_count = 0
-
-    for i, o_row in odoo[~odoo["matched"]].iterrows():
-        date_min = o_row["date"] - timedelta(days=day_tolerance)
-        date_max = o_row["date"] + timedelta(days=day_tolerance)
-
-        candidates = bank[
-            (~bank["matched"]) &
-            (bank["amount"] == o_row["amount"]) &
-            (bank["date"] >= date_min) &
-            (bank["date"] <= date_max)
-        ]
-        if not candidates.empty:
-            # Pick closest date
-            j = (candidates["date"] - o_row["date"]).abs().idxmin()
-            match_id = f"NEAR-{match_count+1:04d}"
-            odoo.at[i, "matched"] = True
-            odoo.at[i, "match_type"] = f"NEAR (±{day_tolerance}d)"
-            odoo.at[i, "match_id"] = match_id
-            bank.at[j, "matched"] = True
-            bank.at[j, "match_type"] = f"NEAR (±{day_tolerance}d)"
-            bank.at[j, "match_id"] = match_id
-            match_count += 1
-
-    print(f"  Pass 2 - Near matches (±{day_tolerance}d):    {match_count}")
-    return odoo, bank
+def exact_match(odoo, bank):
+    return _match(odoo, bank, "EXACT")
 
 
-def amount_only_match(odoo: pd.DataFrame, bank: pd.DataFrame, day_window: int = 10) -> tuple:
-    """
-    Pass 3: Amount-only match within a wider date window.
-    Flags as REVIEW — human eye needed.
-    """
-    match_count = 0
+def near_match(odoo, bank, day_tolerance=3):
+    return _match(odoo, bank, "NEAR", day_tolerance)
 
-    for i, o_row in odoo[~odoo["matched"]].iterrows():
-        date_min = o_row["date"] - timedelta(days=day_window)
-        date_max = o_row["date"] + timedelta(days=day_window)
 
-        candidates = bank[
-            (~bank["matched"]) &
-            (bank["amount"] == o_row["amount"]) &
-            (bank["date"] >= date_min) &
-            (bank["date"] <= date_max)
-        ]
-        if not candidates.empty:
-            j = (candidates["date"] - o_row["date"]).abs().idxmin()
-            match_id = f"REVIEW-{match_count+1:04d}"
-            odoo.at[i, "matched"] = True
-            odoo.at[i, "match_type"] = f"AMOUNT-ONLY (±{day_window}d)"
-            odoo.at[i, "match_id"] = match_id
-            bank.at[j, "matched"] = True
-            bank.at[j, "match_type"] = f"AMOUNT-ONLY (±{day_window}d)"
-            bank.at[j, "match_id"] = match_id
-            match_count += 1
-
-    print(f"  Pass 3 - Amount-only matches: {match_count}")
-    return odoo, bank
+def amount_only_match(odoo, bank, day_window=10):
+    return _match(odoo, bank, "REVIEW", day_window)
 
 
 # ─────────────────────────────────────────────
